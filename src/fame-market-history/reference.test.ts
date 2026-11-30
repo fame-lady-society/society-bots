@@ -136,7 +136,20 @@ test("boundary search selects predecessor, not the block on the boundary", async
   expect(result.after.number).toBe(300);
   expect(calls.length).toBeLessThan(12);
 });
-test("nonmonotonic headers or changed boundary hashes fail", async () => {
+test("boundary search selects the first block when timestamps repeat", async () => {
+  const header = (n: number) => ({
+    ...referenceHeader(n),
+    timestamp: epoch + (n < 3 ? 599 : 600),
+  });
+  const result = await referenceBoundary(
+    epoch + 300,
+    header(1),
+    header(5),
+    async (n) => header(n),
+  );
+  expect(result).toEqual({ block: header(2), after: header(3) });
+});
+test("decreasing header timestamps fail", async () => {
   await expect(
     referenceBoundary(
       epoch + 300,
@@ -144,7 +157,17 @@ test("nonmonotonic headers or changed boundary hashes fail", async () => {
       referenceHeader(600),
       async (n) => ({ ...referenceHeader(n), timestamp: epoch }),
     ),
-  ).rejects.toThrow();
+  ).rejects.toThrow("Nonmonotonic reference headers");
+});
+test("a mismatched boundary parent hash fails", async () => {
+  await expect(
+    referenceBoundary(
+      epoch + 300,
+      referenceHeader(299),
+      { ...referenceHeader(300), parentHash: referenceHeader(298).hash },
+      async (n) => referenceHeader(n),
+    ),
+  ).rejects.toThrow("Reference canonical boundary changed");
 });
 test("one day collects all 288 boundaries and resume after lost commit response skips nothing", async () => {
   const revision = referencePolicy(scope).revision;

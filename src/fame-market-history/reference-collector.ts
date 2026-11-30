@@ -25,10 +25,11 @@ export async function referenceBoundary(
   while (high.number - low.number > 1) {
     const number = Math.floor((low.number + high.number) / 2);
     const mid = await header(number);
+    // Base blocks can share a timestamp. Find the first block at or after end.
     if (
       mid.number !== number ||
-      mid.timestamp <= low.timestamp ||
-      mid.timestamp >= high.timestamp
+      mid.timestamp < low.timestamp ||
+      mid.timestamp > high.timestamp
     )
       throw new Error("Nonmonotonic reference headers");
     if (mid.timestamp < end) low = mid;
