@@ -4,6 +4,7 @@ import {
   type ReadPublication,
 } from "./dated-publication.ts";
 import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { HistoryError } from "./api.ts";
 import { admissionOrigins } from "./pool-lifecycle.ts";
 import type { Scope } from "./model.ts";
@@ -37,13 +38,28 @@ interface Cursor {
 const reset = (): never => {
   throw new HistoryError(409, "cursor-reset-required");
 };
-const encode = (c: Cursor) =>
-  Buffer.from(JSON.stringify(c)).toString("base64url");
+function encode(c: Cursor, crossTable: boolean) {
+  const bytes = Buffer.from(JSON.stringify(c));
+  const encoded = bytes.toString("base64url");
+  if (!crossTable || encoded.length <= 1024) return encoded;
+  // Keep source manifests pinned within the website's cursor size limit.
+  const compact = `Z${deflateRawSync(bytes).toString("base64url")}`;
+  if (compact.length > 1024)
+    throw new HistoryError(503, "history-read-budget-exceeded");
+  return compact;
+}
 function decode(raw: string): Cursor {
   if (raw.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(raw))
     throw new HistoryError(400, "invalid-query");
   try {
-    const c = JSON.parse(Buffer.from(raw, "base64url").toString());
+    const compact = raw.startsWith("Z");
+    const body = Buffer.from(compact ? raw.slice(1) : raw, "base64url");
+    const c = JSON.parse(
+      (compact
+        ? inflateRawSync(body, { maxOutputLength: 8192 })
+        : body
+      ).toString(),
+    );
     if (c.v !== 1) return reset();
     if (c.sources !== undefined) validateSources(c.sources);
     if (
@@ -189,6 +205,7 @@ export async function readChart(
   now = Date.now,
   pinned?: ReadPublication,
   history: HistorySegment[] = [],
+  historyTable = table,
 ) {
   const reader = historyReader(
       db,
@@ -196,6 +213,7 @@ export async function readChart(
       sampledPolicy(scope).revision,
       now,
       history,
+      historyTable,
     ),
     revision = reader.revision;
   const c = request.cursor ? decode(request.cursor) : null;
@@ -258,16 +276,19 @@ export async function readChart(
     if (s === "published") throw new Error("Missing published chart page");
     return gap(t, s, request.series);
   });
-  const cursor = encode({
-    v: 1,
-    revision,
-    generation: current.generation,
-    ...("sources" in current ? { sources: current.sources } : {}),
-    currency: request.currency,
-    series: request.series,
-    from: request.from,
-    to: request.to,
-  });
+  const cursor = encode(
+    {
+      v: 1,
+      revision,
+      generation: current.generation,
+      ...("sources" in current ? { sources: current.sources } : {}),
+      currency: request.currency,
+      series: request.series,
+      from: request.from,
+      to: request.to,
+    },
+    historyTable !== table,
+  );
   const response = {
     version: "fame-chart-v1" as const,
     mode: c ? ("delta" as const) : ("snapshot" as const),

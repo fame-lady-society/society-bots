@@ -30,12 +30,12 @@ const history = [
   { from: 0, to: boundary, scopeId: source.id, policyRevision: oldRevision },
 ];
 const key = (k: any) => `${k.pk}|${k.sk}`;
-function fixture() {
+function fixture(useTargetThroughout = false, seed = true) {
   const data = new Map<string, any>(),
     reads: string[] = [];
   const publications = new Map<string, SampledPublication>();
   const append = (t: number) => {
-    const scope = t < boundary ? source : target,
+    const scope = !useTargetThroughout && t < boundary ? source : target,
       revision = sampledPolicy(scope).revision;
     const e = sampledFixture(t, scope),
       o = deriveSampledObservation(scope, e);
@@ -114,8 +114,10 @@ function fixture() {
       };
     },
   } as unknown as DynamoDBDocumentClient;
-  append(boundary - 600);
-  append(boundary - 300);
+  if (seed) {
+    append(boundary - 600);
+    append(boundary - 300);
+  }
   return { db, data, reads, append, publications };
 }
 const request = {
@@ -124,6 +126,63 @@ const request = {
   currency: "ETH" as const,
   series: "market",
 };
+test("chart and paginated activity join separate tables with the same pool policy", async () => {
+  const archive = fixture(true);
+  const live = fixture(true, false);
+  live.append(boundary);
+  live.append(boundary + 300);
+  const db = {
+    send: async (command: any) => {
+      const { TableName, RequestItems } = command.input;
+      if (!RequestItems)
+        return (TableName === "archive" ? archive.db : live.db).send(command);
+      const table = Object.keys(RequestItems)[0];
+      const result = await (table === "archive" ? archive.db : live.db).send({
+        input: { RequestItems: { table: RequestItems[table] } },
+      } as any);
+      return { Responses: { [table]: (result as any).Responses.table } };
+    },
+  } as unknown as DynamoDBDocumentClient;
+  const segments = [
+    { from: 0, to: boundary, scopeId: target.id, policyRevision: newRevision },
+  ];
+  const chart = await readChart(
+    db,
+    "live",
+    target,
+    request,
+    Date.now,
+    undefined,
+    segments,
+    "archive",
+  );
+  expect(chart.upserts.map((row) => row.publicationStatus)).toEqual(
+    Array(4).fill("published"),
+  );
+  expect(chart.cursor.length).toBeLessThanOrEqual(1024);
+  const requestActivity = { ...request, type: "all" as const, limit: 1 };
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await readActivity(
+      db,
+      "live",
+      target,
+      { ...requestActivity, cursor },
+      Date.now,
+      segments,
+      "archive",
+    );
+    ids.push(...page.rows.map((row) => row.id));
+    cursor = page.nextCursor ?? undefined;
+    if (cursor) expect(cursor.length).toBeLessThanOrEqual(1500);
+  } while (cursor);
+  expect(ids).toEqual(
+    [boundary + 300, boundary, boundary - 300, boundary - 600].map(
+      (t) => `event:${t}`,
+    ),
+  );
+});
 test.each(["ETH", "USDC"] as const)(
   "%s chart preserves old bytes and stitches new pages with deltas",
   async (currency) => {

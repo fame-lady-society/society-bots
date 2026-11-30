@@ -19,4 +19,5 @@ new FameMarketHistory(stack, "History", {
   poolStateTableName: required("FAME_HISTORY_POOL_STATE_TABLE"),
   apiId: required("FAME_HISTORY_API_ID"),
   authorizerId: required("FAME_HISTORY_AUTHORIZER_ID"),
+  archiveTableName: process.env.FAME_HISTORY_ARCHIVE_TABLE,
 });

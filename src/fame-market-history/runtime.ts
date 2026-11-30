@@ -1,3 +1,4 @@
+import { rangeSecondsForPools } from "./limits.ts";
 import { activeDataset } from "./dataset.ts";
 import { fameHistoryRegistry } from "./registry.ts";
 import { collect } from "./collector.ts";
@@ -31,7 +32,8 @@ export function configuration(env: NodeJS.ProcessEnv, dryRun = false) {
     poolStateTable: required(env, "FAME_HISTORY_POOL_STATE_TABLE"),
     startBlock: numeric("FAME_HISTORY_START_BLOCK"),
     maxRequests: numeric("FAME_HISTORY_MAX_REQUESTS", 256),
-    maxBlocks: numeric("FAME_HISTORY_MAX_BLOCKS", 500),
+    maxBlocks: numeric("FAME_HISTORY_MAX_BLOCKS", 25000),
+    batchBuckets: Math.min(12, numeric("FAME_HISTORY_BACKFILL_BUCKETS", 4)),
     maxEvents: numeric("FAME_HISTORY_MAX_EVENTS", 5000),
     maxResponseBytes: numeric(
       "FAME_HISTORY_MAX_RESPONSE_BYTES",
@@ -73,13 +75,13 @@ export async function runHistory(
   try {
     const referenceRpc = boundedTransport({
       url: config.rpcUrl,
-      maxRequests: 96,
+      maxRequests: config.batchBuckets * 32,
       maxResponseBytes: 256 * 1024,
       deadline,
     });
     const sampledRpc = boundedTransport({
       url: config.rpcUrl,
-      maxRequests: 160,
+      maxRequests: config.batchBuckets * 32,
       maxResponseBytes: 256 * 1024,
       deadline,
     });
@@ -91,6 +93,7 @@ export async function runHistory(
         startBlock: config.startBlock,
         maxBlocks: config.maxBlocks,
         maxEvents: config.maxEvents,
+        maxRangeSeconds: rangeSecondsForPools(scope.pools.length),
         dryRun,
       }),
       dryRun
@@ -100,6 +103,7 @@ export async function runHistory(
             store: awsReferences({ ...config, scope }),
             chain: chainReader(scope, referenceRpc.transport, 1),
             sample: referenceReader(scope, referenceRpc.transport),
+            maxBuckets: config.batchBuckets,
             canContinue: () =>
               referenceRpc.capacity.remainingRequests() > 32 &&
               Date.now() < deadline - 30000,
@@ -114,6 +118,7 @@ export async function runHistory(
             () =>
               sampledRpc.capacity.remainingRequests() > 32 &&
               Date.now() < deadline - 30000,
+            config.batchBuckets,
           ),
     ]);
     console.log(

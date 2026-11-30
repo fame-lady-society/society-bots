@@ -1,11 +1,15 @@
 import additions from "./isolated-pools.json" with { type: "json" };
 import { parseFamePoolStateRegistry } from "../fame-swap-pool-state/registry/index.ts";
 import { activeDataset } from "./dataset.ts";
+import { fullScope } from "./full-scope.ts";
 import { parseAvailabilityRequest } from "./availability-api.ts";
 import { parseActivityRequest, readActivity } from "./activity-api.ts";
 import { digest } from "./model.ts";
 import { sampledPolicy } from "./sampled-market.ts";
-import { historyReader as datedReader } from "./history-reader.ts";
+import {
+  completedArchiveHistory,
+  historyReader as datedReader,
+} from "./history-reader.ts";
 import { gzipSync } from "node:zlib";
 import { parseChartRequest, readChart } from "./chart-api.ts";
 import type { APIGatewayProxyEventV2 } from "aws-lambda";
@@ -31,6 +35,23 @@ const db = DynamoDBDocumentClient.from(
     requestHandler: { connectionTimeout: 1000, requestTimeout: 1500 },
   }),
 );
+const archiveScopeId = fullScope().id;
+
+async function readerHistory(
+  live: Awaited<ReturnType<typeof activeDataset>>,
+  liveTable: string,
+) {
+  const archiveTable = process.env.FAME_HISTORY_ARCHIVE_TABLE;
+  if (!archiveTable || live.scope.id !== archiveScopeId)
+    return { history: live.history, historyTable: liveTable };
+  if (archiveTable === liveTable || live.history.length)
+    throw new Error("Invalid historical archive configuration");
+  return {
+    history: await completedArchiveHistory(db, archiveTable, live.scope.id),
+    historyTable: archiveTable,
+  };
+}
+
 export async function handler(event: APIGatewayProxyEventV2) {
   const headers = {
     "content-type": "application/json",
@@ -52,12 +73,14 @@ export async function handler(event: APIGatewayProxyEventV2) {
         db,
         AbortSignal.timeout(1500),
       );
+      const { history, historyTable } = await readerHistory(selected, table);
       const body = await datedReader(
         db,
         table,
         sampledPolicy(selected.scope).revision,
         Date.now,
-        selected.history,
+        history,
+        historyTable,
       ).availability(before);
       return { statusCode: 200, headers, body: JSON.stringify(body) };
     }
@@ -87,6 +110,10 @@ export async function handler(event: APIGatewayProxyEventV2) {
     if (!table) throw new Error("Missing history table");
     // Leave room for the existing 6.5s page-read budget inside the 10s Lambda.
     const selected = await activeDataset(table, db, AbortSignal.timeout(1500));
+    const { history, historyTable } =
+      chart || activity || sampled
+        ? await readerHistory(selected, table)
+        : { history: selected.history, historyTable: table };
     scope = selected.scope;
     const metadata = selected.metadata;
     const metadataRevision = servingRevision(scope, metadata);
@@ -99,7 +126,8 @@ export async function handler(event: APIGatewayProxyEventV2) {
           table,
           sampledPolicy(scope).revision,
           Date.now,
-          selected.history,
+          history,
+          historyTable,
         ).window(chartRequest!.from, chartRequest!.to)
       : undefined;
     const etag =
@@ -126,7 +154,8 @@ export async function handler(event: APIGatewayProxyEventV2) {
           scope,
           activityRequest!,
           Date.now,
-          selected.history,
+          history,
+          historyTable,
         )
       : chart
         ? await readChart(
@@ -136,7 +165,8 @@ export async function handler(event: APIGatewayProxyEventV2) {
             chartRequest!,
             Date.now,
             publication,
-            selected.history,
+            history,
+            historyTable,
           )
         : sampled
           ? await readSampledMarket(
@@ -145,7 +175,8 @@ export async function handler(event: APIGatewayProxyEventV2) {
               scope,
               sampledRequest!,
               Date.now,
-              selected.history,
+              history,
+              historyTable,
             )
           : await historyReader({
               db,

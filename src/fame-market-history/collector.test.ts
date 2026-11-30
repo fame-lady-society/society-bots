@@ -93,6 +93,22 @@ test("valuation transport failure cannot advance raw coverage", async () => {
   expect(f.cursor().nextBlock).toBe(100);
 });
 
+test("bounds larger ranges by publication time before scanning events", async () => {
+  const f = fixture();
+  await expect(
+    collect({
+      chain: f.chain,
+      store: f.store,
+      scope,
+      startBlock: 100,
+      maxBlocks: 11,
+      maxEvents: 100,
+      maxRangeSeconds: 4,
+    }),
+  ).resolves.toMatchObject({ fromBlock: 100, toBlock: 103 });
+  expect(f.cursor().nextBlock).toBe(104);
+});
+
 test("archives ordered lossless logs and coverage before advancing", async () => {
   const f = fixture([event({ logIndex: 2 }), event(), event()]);
   expect(await f.run()).toMatchObject({

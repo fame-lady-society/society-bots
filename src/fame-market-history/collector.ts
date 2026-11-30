@@ -1,5 +1,10 @@
 import { gzipSync } from "node:zlib";
-import { isCapacityError, WorkLimit, RangeLimit } from "./limits.ts";
+import {
+  isCapacityError,
+  limitRangeEnd,
+  WorkLimit,
+  RangeLimit,
+} from "./limits.ts";
 import { validateSnapshots, type ValuationSnapshot } from "./valuation.ts";
 import {
   digest,
@@ -66,6 +71,7 @@ export async function collect({
   maxEvents,
   dryRun = false,
   endBlock,
+  maxRangeSeconds,
 }: {
   chain: ChainReader;
   store: ArchiveStore;
@@ -76,6 +82,7 @@ export async function collect({
   dryRun?: boolean;
   /** Inclusive, explicit replay boundary; never substitutes for finalized head. */
   endBlock?: number;
+  maxRangeSeconds?: number;
 }): Promise<CollectResult> {
   integer(startBlock, "start block", 1);
   integer(maxBlocks, "max blocks", 1);
@@ -104,7 +111,7 @@ export async function collect({
     endBlock ?? finalized.number,
     fromBlock + Math.min(maxBlocks, cursor.maxBlocks ?? maxBlocks) - 1,
   );
-  const requestedBlocks = toBlock - fromBlock + 1;
+  let requestedBlocks = toBlock - fromBlock + 1;
   const result = {
     scopeId: scope.id,
     fromBlock,
@@ -121,6 +128,15 @@ export async function collect({
       throw new Error(
         "Committed boundary hash changed; history repair required",
       );
+    if (maxRangeSeconds !== undefined) {
+      toBlock = await limitRangeEnd(
+        chain.header,
+        previous,
+        toBlock,
+        maxRangeSeconds,
+      );
+      requestedBlocks = toBlock - fromBlock + 1;
+    }
     const scanned = await chain.logs(fromBlock, toBlock);
     if (integer(scanned.throughBlock, "scanned boundary", fromBlock) > toBlock)
       throw new Error("Scanned boundary exceeds requested range");
