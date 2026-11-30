@@ -1,8 +1,12 @@
 /** Compose immutable, dated market definitions without copying retained history. */
-import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { GetCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { HistoryError } from "./api.ts";
-import { validateHistory, type HistorySegment } from "./dataset.ts";
-import { digest } from "./model.ts";
+import {
+  activeDataset,
+  validateHistory,
+  type HistorySegment,
+} from "./dataset.ts";
+import { digest, integer } from "./model.ts";
 import { sampledReader } from "./sampled-reader.ts";
 import {
   validateSources,
@@ -10,7 +14,44 @@ import {
   type ReadPublication,
 } from "./dated-publication.ts";
 import type { SampledBucket, SampledPageRef } from "./sampled-live.ts";
-import type { Currency } from "./sampled-market.ts";
+import { sampledPolicy, type Currency } from "./sampled-market.ts";
+
+export async function completedArchiveHistory(
+  db: DynamoDBDocumentClient,
+  table: string,
+  scopeId: string,
+) {
+  const signal = AbortSignal.timeout(1500);
+  const [archive, { Item: run }] = await Promise.all([
+    activeDataset(table, db, signal),
+    db.send(
+      new GetCommand({
+        TableName: table,
+        Key: { pk: "candidate:full-v1", sk: "run" },
+        ConsistentRead: true,
+      }),
+      { abortSignal: signal },
+    ),
+  ]);
+  if (
+    run?.state !== "complete" ||
+    run.completedChunks !== run.totalChunks ||
+    archive.scope.id !== scopeId
+  )
+    throw new Error("Historical archive is incomplete or has the wrong scope");
+  const boundary = integer(run.to, "historical archive cutoff", 300);
+  const history = [
+    ...archive.history,
+    {
+      from: archive.history.at(-1)?.to ?? 0,
+      to: boundary,
+      scopeId,
+      policyRevision: sampledPolicy(archive.scope).revision,
+    },
+  ];
+  validateHistory(history);
+  return history;
+}
 
 export function historyReader(
   db: DynamoDBDocumentClient,
@@ -18,9 +59,13 @@ export function historyReader(
   currentRevision: string,
   now = Date.now,
   history: HistorySegment[] = [],
+  historyTable = table,
 ) {
   validateHistory(history);
-  if (history.some((s) => s.policyRevision === currentRevision))
+  if (
+    historyTable === table &&
+    history.some((s) => s.policyRevision === currentRevision)
+  )
     throw new Error("Current policy repeats historical membership");
   const current = sampledReader(db, table, currentRevision, now);
   if (!history.length)
@@ -28,18 +73,36 @@ export function historyReader(
       ...current,
       revision: currentRevision,
       revisionAt: (_t: number) => currentRevision,
+      tableAt: (_t: number) => table,
     };
-  const revision = digest(JSON.stringify({ currentRevision, history }));
+  const acrossTables = historyTable !== table;
+  const revision = digest(
+    JSON.stringify({
+      currentRevision,
+      history,
+      ...(acrossTables ? { historyTable } : {}),
+    }),
+  );
   const segments = [
-    ...history,
-    { from: history.at(-1)!.to, to: Infinity, policyRevision: currentRevision },
-  ];
+    ...history.map((segment) => ({ ...segment, table: historyTable })),
+    {
+      from: history.at(-1)!.to,
+      to: Infinity,
+      policyRevision: currentRevision,
+      table,
+    },
+  ].map((segment) => ({
+    ...segment,
+    sourceId: acrossTables
+      ? digest(JSON.stringify([segment.table, segment.policyRevision]))
+      : segment.policyRevision,
+  }));
   // All readers share the same deadline, including old snapshot and page reads.
   const started = now();
   const readers = new Map(
     segments.map((s) => [
-      s.policyRevision,
-      sampledReader(db, table, s.policyRevision, () => now(), {
+      s.sourceId,
+      sampledReader(db, s.table, s.policyRevision, () => now(), {
         emptyFrom: s.from,
         forceWindow: true,
       }),
@@ -49,8 +112,10 @@ export function historyReader(
     if (now() - started >= 6500)
       throw new HistoryError(503, "history-read-budget-exceeded");
   };
-  const revisionAt = (t: number) =>
-    segments.find((s) => t >= s.from && t < s.to)!.policyRevision;
+  const segmentAt = (t: number) =>
+    segments.find((s) => t >= s.from && t < s.to)!;
+  const revisionAt = (t: number) => segmentAt(t).policyRevision;
+  const tableAt = (t: number) => segmentAt(t).table;
   const window = async (
     from: number,
     to: number,
@@ -70,12 +135,8 @@ export function historyReader(
     if (sources) {
       validateSources(sources);
       if (
-        sources.some(
-          (s) => !included.some((i) => i.policyRevision === s.revision),
-        ) ||
-        included.some(
-          (i) => !sources.some((s) => s.revision === i.policyRevision),
-        )
+        sources.some((s) => !included.some((i) => i.sourceId === s.revision)) ||
+        included.some((i) => !sources.some((s) => s.revision === i.sourceId))
       )
         throw new HistoryError(400, "invalid-query");
     }
@@ -86,20 +147,18 @@ export function historyReader(
       budget();
       const lower = Math.max(from, s.from),
         upper = Math.min(to, s.to);
-      const p = await readers.get(s.policyRevision)!.window(
+      const p = await readers.get(s.sourceId)!.window(
         lower,
         upper,
         sources
-          ?.filter((v) => v.revision === s.policyRevision)
+          ?.filter((v) => v.revision === s.sourceId)
           .map(({ revision: _, ...v }) => v),
       );
       if (!("sources" in p)) throw new Error("Unpinned history segment");
       pages.push(
         ...p.pages.filter((r) => r.timestamp >= lower && r.timestamp < upper),
       );
-      selected.push(
-        ...p.sources.map((v) => ({ ...v, revision: s.policyRevision })),
-      );
+      selected.push(...p.sources.map((v) => ({ ...v, revision: s.sourceId })));
       nextTimestamp = Math.max(nextTimestamp, Math.min(upper, p.nextTimestamp));
     }
     const body = {
@@ -122,13 +181,11 @@ export function historyReader(
     const result = new Map<number, SampledBucket>();
     let bytes = 0;
     for (const s of segments) {
-      const part = refs.filter(
-        (r) => revisionAt(r.timestamp) === s.policyRevision,
-      );
+      const part = refs.filter((r) => segmentAt(r.timestamp) === s);
       if (!part.length) continue;
       budget();
       for (const [t, b] of await readers
-        .get(s.policyRevision)!
+        .get(s.sourceId)!
         .pages(part, currency)) {
         bytes += Buffer.byteLength(JSON.stringify(b));
         if (bytes > 2 * 1024 * 1024)
@@ -139,7 +196,7 @@ export function historyReader(
     return result;
   };
   const availability = async (before?: number) => {
-    const first = await readers.get(segments[0].policyRevision)!.availability();
+    const first = await readers.get(segments[0].sourceId)!.availability();
     budget();
     const live = await current.get("published");
     const latest = live
@@ -154,5 +211,13 @@ export function historyReader(
         : { before, hasEarlier: first.earliestAvailableTimestamp < before }),
     };
   };
-  return { ...current, revision, revisionAt, window, pages, availability };
+  return {
+    ...current,
+    revision,
+    revisionAt,
+    tableAt,
+    window,
+    pages,
+    availability,
+  };
 }

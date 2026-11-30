@@ -1,5 +1,9 @@
 import { servingRevision } from "../../src/fame-market-history/revision.ts";
 import { aggregateNext } from "../../src/fame-market-history/worker.ts";
+import {
+  limitRangeEnd,
+  rangeSecondsForPools,
+} from "../../src/fame-market-history/limits.ts";
 import { awsAggregation } from "../../src/fame-market-history/worker-storage.ts";
 /** Explicit, resumable scope admission. `prepare` writes a local plan only.
  * `stage --apply` writes a separate dataset; `activate --apply` is an operator
@@ -7,6 +11,7 @@ import { awsAggregation } from "../../src/fame-market-history/worker-storage.ts"
 import { readFile } from "node:fs/promises";
 import { DynamoDBClient, DescribeTableCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import {
   S3Client,
   HeadBucketCommand,
@@ -36,6 +41,10 @@ import {
   progressKey,
 } from "../../src/fame-market-history/keys.ts";
 import { fameHistoryRegistry } from "../../src/fame-market-history/registry.ts";
+import {
+  fullMetadata,
+  fullScope,
+} from "../../src/fame-market-history/full-scope.ts";
 import { sampledPolicy } from "../../src/fame-market-history/sampled-market.ts";
 import { sampledReader as readSamples } from "../../src/fame-market-history/sampled-reader.ts";
 import { sampledReader as rpcSamples } from "../../src/fame-market-history/sampled-rpc.ts";
@@ -76,10 +85,11 @@ try {
     extra.length ||
     (mode === "stage" || mode === "activate"
       ? apply !== "--apply"
-      : apply !== undefined)
+      : apply !== undefined &&
+        !(mode === "prepare" && apply.startsWith("--eight-pool-from=")))
   )
     throw new Error(
-      "Usage: expand-scope.ts prepare|verify plan.json OR stage|activate plan.json --apply",
+      "Usage: expand-scope.ts prepare plan.json [--eight-pool-from=UNIX_SECONDS], verify plan.json, or stage|activate plan.json --apply",
     );
   const table = process.env.FAME_HISTORY_TABLE,
     bucket = process.env.FAME_HISTORY_BUCKET;
@@ -147,8 +157,20 @@ try {
     );
     const latest = await manifestAt(active.scopeId, cursor.nextBlock - 1);
     const source = readArchive(latest, await download(latest)).scope;
-    const target = historyScope(fameHistoryRegistry);
-    const metadata = JSON.parse(
+    const eightPoolFrom = apply
+      ? integer(
+          Number(apply.slice("--eight-pool-from=".length)),
+          "history join",
+          300,
+        )
+      : undefined;
+    if (eightPoolFrom !== undefined && eightPoolFrom % 300 !== 0)
+      throw new Error("History join must align to a five-minute bucket");
+    const target =
+      eightPoolFrom === undefined
+        ? historyScope(fameHistoryRegistry)
+        : fullScope();
+    const baseMetadata = JSON.parse(
       await readFile(
         new URL(
           "../../src/fame-market-history/token-metadata.json",
@@ -157,10 +179,12 @@ try {
         "utf8",
       ),
     ) as TokenMetadata;
+    const metadata =
+      eightPoolFrom === undefined ? baseMetadata : fullMetadata(baseMetadata);
     const priorMetadata = {
-      ...metadata,
+      ...baseMetadata,
       poolTokens: Object.fromEntries(
-        Object.entries(metadata.poolTokens).filter(([id]) =>
+        Object.entries(baseMetadata.poolTokens).filter(([id]) =>
           source.pools.some((p) => p.id === id),
         ),
       ),
@@ -182,7 +206,15 @@ try {
     // so the live collector's configured immutable start remains valid at handoff.
     const first = await manifestAt(source.id, cursor.startBlock);
     const firstBatch = readArchive(first, await download(first));
-    const sampleStart = publication.nextTimestamp - 289 * 300;
+    if (
+      eightPoolFrom !== undefined &&
+      eightPoolFrom >= publication.nextTimestamp
+    )
+      throw new Error("History join must be within the published live history");
+    const sampleStart =
+      eightPoolFrom === undefined
+        ? publication.nextTimestamp - 289 * 300
+        : eightPoolFrom - 300;
     const job: ExpansionJob = {
       version: "fame-scope-expansion-v1",
       tableArn,
@@ -230,7 +262,17 @@ try {
       const revision = sampledPolicy(target.scope).revision;
       const sampled = awsSampled({ table, bucket, db, s3, ...target });
       if (mode === "stage") {
-        const url = process.env.FAME_HISTORY_RPC_URL;
+        const parameter = process.env.FAME_HISTORY_RPC_PARAMETER;
+        const configured = parameter
+          ? await new SSMClient({ maxAttempts: 2 }).send(
+              new GetParameterCommand({
+                Name: parameter,
+                WithDecryption: true,
+              }),
+            )
+          : undefined;
+        const url =
+          configured?.Parameter?.Value ?? process.env.FAME_HISTORY_RPC_URL;
         if (!url) throw new Error("Missing history RPC URL");
         phase = "registration";
         await registerExpansion(db, table, job);
@@ -265,10 +307,17 @@ try {
         );
         phase = "raw-expansion";
         let rawRanges = 0;
-        while (rawRanges < 12 && rpc.capacity.canScan()) {
+        while (rawRanges < 24 && rpc.capacity.canScan()) {
           const cursor = await store.cursor(target.scope.id, job.startBlock);
           if (cursor.nextBlock >= sourceCursor.nextBlock) break;
           const manifest = await manifestAt(source.scope.id, cursor.nextBlock);
+          const previous = await chain.header(cursor.nextBlock - 1);
+          const end = await limitRangeEnd(
+            chain.header,
+            previous,
+            Math.min(manifest.toBlock, cursor.nextBlock + 24999),
+            rangeSecondsForPools(target.scope.pools.length),
+          );
           const result = await expandRange({
             source: source.scope,
             target: target.scope,
@@ -277,15 +326,25 @@ try {
             chain,
             store,
             startBlock: job.startBlock,
-            maxBlocks: 500,
+            maxBlocks: end - cursor.nextBlock + 1,
             maxEvents: 10000,
           });
           rawRanges++;
           if (result.status !== "archived") break;
         }
         phase = "historical-sampling";
-        if (rpc.capacity.canScan()) {
-          if ((await chain.header(job.anchor.number)).hash !== job.anchor.hash)
+        if (Date.now() < deadline - 60000) {
+          const sampleRpc = boundedTransport({
+            url,
+            maxRequests: 640,
+            maxResponseBytes: 256 * 1024,
+            deadline,
+          });
+          const sampleChain = chainReader(target.scope, sampleRpc.transport, 1);
+          if (
+            (await sampleChain.header(job.anchor.number)).hash !==
+            job.anchor.hash
+          )
             throw new Error("Expansion anchor changed");
           await sampled.cursor({
             startTimestamp: job.sampleStart,
@@ -296,10 +355,11 @@ try {
           await collectSampled(
             target.scope,
             sampled,
-            chain,
-            rpcSamples(target.scope, rpc.transport),
+            sampleChain,
+            rpcSamples(target.scope, sampleRpc.transport),
             () =>
-              rpc.capacity.canScan() && rpc.capacity.remainingRequests() > 32,
+              Date.now() < deadline - 60000 &&
+              sampleRpc.capacity.remainingRequests() > 32,
             12,
           );
         }
@@ -315,7 +375,7 @@ try {
           },
         });
         let aggregatedRanges = 0;
-        while (aggregatedRanges < 12 && Date.now() < deadline - 60000) {
+        while (aggregatedRanges < 24 && Date.now() < deadline - 60000) {
           const result = await aggregateNext({
             ...target,
             startBlock: job.startBlock,

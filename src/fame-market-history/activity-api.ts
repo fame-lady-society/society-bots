@@ -131,6 +131,7 @@ export async function readActivity(
   request: ActivityRequest,
   now = Date.now,
   history: HistorySegment[] = [],
+  historyTable = table,
 ) {
   const reader = historyReader(
       db,
@@ -138,6 +139,7 @@ export async function readActivity(
       sampledPolicy(scope).revision,
       now,
       history,
+      historyTable,
     ),
     revision = reader.revision,
     started = now();
@@ -182,39 +184,52 @@ export async function readActivity(
     return AbortSignal.timeout(remaining);
   };
   // A bounded metadata batch covers quiet/sparse filters without serial per-bucket reads.
-  const batch = refs.slice(page, page + 16),
-    keys = batch.map((r) => activityKey(reader.revisionAt(r.timestamp), r));
+  const batch = refs.slice(page, page + 16);
   const indexes = new Map<string, ActivityIndex>();
-  let pending = keys;
-  for (let attempt = 0; pending.length; attempt++) {
-    const r = await db.send(
-      new BatchGetCommand({
-        RequestItems: { [table]: { Keys: pending, ConsistentRead: true } },
-      }),
-      { abortSignal: signal() },
+  const byTable = new Map<string, typeof batch>();
+  for (const ref of batch) {
+    const sourceTable = reader.tableAt(ref.timestamp);
+    const group = byTable.get(sourceTable) ?? [];
+    group.push(ref);
+    byTable.set(sourceTable, group);
+  }
+  for (const [sourceTable, refs] of byTable) {
+    const keys = refs.map((r) =>
+      activityKey(reader.revisionAt(r.timestamp), r),
     );
-    for (const item of r.Responses?.[table] ?? []) {
-      if (
-        !keys.some((k) => k.pk === item.pk && k.sk === item.sk) ||
-        typeof item.body !== "string"
-      )
-        throw new Error("Invalid activity index");
-      if (indexes.has(item.sk)) throw new Error("Duplicate activity index");
-      const index = validateActivityIndex(JSON.parse(item.body));
-      indexes.set(item.sk, index);
-    }
-    pending = (r.UnprocessedKeys?.[table]?.Keys ?? []).map((k) => {
-      const expected = keys.find((e) => e.pk === k.pk && e.sk === k.sk);
-      if (!expected || indexes.has(expected.sk))
-        throw new Error("Invalid unprocessed activity key");
-      return expected;
-    });
-    if (new Set(pending.map((k) => k.sk)).size !== pending.length)
-      throw new Error("Duplicate unprocessed activity key");
-    if (pending.length) {
-      if (attempt >= 2)
-        throw new HistoryError(503, "history-read-budget-exceeded");
-      await new Promise((r) => setTimeout(r, 30 * 2 ** attempt));
+    let pending = keys;
+    for (let attempt = 0; pending.length; attempt++) {
+      const r = await db.send(
+        new BatchGetCommand({
+          RequestItems: {
+            [sourceTable]: { Keys: pending, ConsistentRead: true },
+          },
+        }),
+        { abortSignal: signal() },
+      );
+      for (const item of r.Responses?.[sourceTable] ?? []) {
+        if (
+          !keys.some((k) => k.pk === item.pk && k.sk === item.sk) ||
+          typeof item.body !== "string"
+        )
+          throw new Error("Invalid activity index");
+        if (indexes.has(item.sk)) throw new Error("Duplicate activity index");
+        const index = validateActivityIndex(JSON.parse(item.body));
+        indexes.set(item.sk, index);
+      }
+      pending = (r.UnprocessedKeys?.[sourceTable]?.Keys ?? []).map((k) => {
+        const expected = keys.find((e) => e.pk === k.pk && e.sk === k.sk);
+        if (!expected || indexes.has(expected.sk))
+          throw new Error("Invalid unprocessed activity key");
+        return expected;
+      });
+      if (new Set(pending.map((k) => k.sk)).size !== pending.length)
+        throw new Error("Duplicate unprocessed activity key");
+      if (pending.length) {
+        if (attempt >= 2)
+          throw new HistoryError(503, "history-read-budget-exceeded");
+        await new Promise((r) => setTimeout(r, 30 * 2 ** attempt));
+      }
     }
   }
   const rows: ActivityRow[] = [],
@@ -257,7 +272,7 @@ export async function readActivity(
       if (chunksRead >= 8 || bytes + c.bytes > 1024 * 1024) break outer;
       const result = await db.send(
         new GetCommand({
-          TableName: table,
+          TableName: reader.tableAt(refs[page].timestamp),
           Key: activityChunkKey(
             reader.revisionAt(refs[page].timestamp),
             c.sha256,

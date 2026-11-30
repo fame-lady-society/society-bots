@@ -8,9 +8,9 @@ import { validateMetadata, type TokenMetadata } from "./decode.ts";
 import { digest, type Manifest, type Scope } from "./model.ts";
 import type { MarketCandle } from "./market.ts";
 import { servingRevision } from "./revision.ts";
+import { MAX_PUBLISHED_CANDLES } from "./limits.ts";
 
 export const LEASE_MS = 180_000;
-export const MAX_PUBLISHED_CANDLES = 90;
 export interface Publication {
   scopeId: string;
   owner: string;

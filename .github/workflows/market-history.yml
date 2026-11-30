@@ -120,6 +120,9 @@ jobs:
             exit 1
           fi
           echo "FAME_HISTORY_TABLE=$HISTORY_TABLE" >> "$GITHUB_ENV"
+          ARCHIVE_TABLE="$(aws cloudformation describe-stacks --stack-name FameHistoryCandidate --query 'Stacks[0].Outputs[?OutputKey==`TableName`].OutputValue | [0]' --output text)"
+          test -n "$ARCHIVE_TABLE" && test "$ARCHIVE_TABLE" != None
+          echo "FAME_HISTORY_ARCHIVE_TABLE=$ARCHIVE_TABLE" >> "$GITHUB_ENV"
           API_ID="$(aws cloudformation describe-stacks --stack-name Bot-prod --query 'Stacks[0].Outputs[?OutputKey==`HistoryApiId`].OutputValue | [0]' --output text)"
           AUTHORIZER_ID="$(aws cloudformation describe-stacks --stack-name Bot-prod --query 'Stacks[0].Outputs[?OutputKey==`HistoryAuthorizerId`].OutputValue | [0]' --output text)"
           test -n "$API_ID" && test "$API_ID" != None

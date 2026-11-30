@@ -134,6 +134,7 @@ export class FameMarketHistory extends Construct {
       poolStateTableName: string;
       apiId: string;
       authorizerId: string;
+      archiveTableName?: string;
     },
   ) {
     super(scope, id);
@@ -242,7 +243,12 @@ export class FameMarketHistory extends Construct {
       memorySize: 256,
       timeout: cdk.Duration.seconds(10),
       logGroup: createLambdaLogGroup(this, "ReaderLogs", "baseOperational"),
-      environment: { FAME_HISTORY_TABLE: table.tableName },
+      environment: {
+        FAME_HISTORY_TABLE: table.tableName,
+        ...(props.archiveTableName
+          ? { FAME_HISTORY_ARCHIVE_TABLE: props.archiveTableName }
+          : {}),
+      },
     });
     reader.addToRolePolicy(
       new iam.PolicyStatement({
@@ -250,6 +256,24 @@ export class FameMarketHistory extends Construct {
         resources: [table.tableArn],
       }),
     );
+    if (props.archiveTableName)
+      reader.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "dynamodb:Query",
+            "dynamodb:GetItem",
+            "dynamodb:BatchGetItem",
+          ],
+          resources: [
+            cdk.Stack.of(this).formatArn({
+              service: "dynamodb",
+              resource: "table",
+              resourceName: props.archiveTableName,
+              arnFormat: cdk.ArnFormat.SLASH_RESOURCE_NAME,
+            }),
+          ],
+        }),
+      );
     reader.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["dynamodb:GetItem", "dynamodb:BatchGetItem"],

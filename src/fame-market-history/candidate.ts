@@ -11,7 +11,7 @@ import {
   type SampledEvidence,
 } from "./sampled-rpc.ts";
 import { referenceBoundary } from "./reference-collector.ts";
-import { MAX_PUBLISHED_CANDLES } from "./worker.ts";
+import { rangeSecondsForPools } from "./limits.ts";
 import { collect, type ArchiveStore, type ChainReader } from "./collector.ts";
 import { publishSampled, type SampledStore } from "./sampled-live.ts";
 
@@ -305,11 +305,7 @@ export async function advanceCandidate(args: {
         endBlock: bounds.end.number,
         // Base has two-second blocks. Reserve two bucket slots for boundary
         // context so all pool candles plus the market fit the atomic publish.
-        maxBlocks: Math.min(
-          2000,
-          (Math.floor(MAX_PUBLISHED_CANDLES / (scope.pools.length + 1)) - 2) *
-            150,
-        ),
+        maxBlocks: Math.min(2000, rangeSecondsForPools(scope.pools.length) / 2),
         maxEvents: 5000,
       });
       steps++;

@@ -40,6 +40,7 @@ export async function readSampledMarket(
   request: ReturnType<typeof parseSampledRequest>,
   now = Date.now,
   history: HistorySegment[] = [],
+  historyTable = table,
 ) {
   const reader = historyReader(
     db,
@@ -47,6 +48,7 @@ export async function readSampledMarket(
     sampledPolicy(scope).revision,
     now,
     history,
+    historyTable,
   );
   const p = await reader.window(request.from, request.to);
   const generation = p.generation;

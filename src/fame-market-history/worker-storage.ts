@@ -1,3 +1,4 @@
+import { MAX_PUBLISHED_CANDLES } from "./limits.ts";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
@@ -15,12 +16,7 @@ import {
   HeadObjectCommand,
 } from "@aws-sdk/client-s3";
 import { digest, integer, type Manifest } from "./model.ts";
-import {
-  LEASE_MS,
-  MAX_PUBLISHED_CANDLES,
-  type AggregationStore,
-  type Publication,
-} from "./worker.ts";
+import { LEASE_MS, type AggregationStore, type Publication } from "./worker.ts";
 
 import { rangeKey, progressKey, candleKey, marketKey } from "./keys.ts";
 

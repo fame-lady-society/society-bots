@@ -22,6 +22,14 @@ export async function handler(_event: unknown, context: Context) {
     "start block",
     1,
   );
+  const backfillBuckets = process.env.FAME_HISTORY_BACKFILL_BUCKETS;
+  const batchBuckets =
+    backfillBuckets === undefined
+      ? undefined
+      : Math.min(
+          12,
+          integer(Number(backfillBuckets), "publication batch buckets", 1),
+        );
   try {
     const { scope, metadata } = await activeDataset(table);
     const outcomes = await Promise.allSettled([
@@ -34,7 +42,7 @@ export async function handler(_event: unknown, context: Context) {
       publishReferences(
         scope,
         awsReferences({ scope, table, bucket }),
-        4,
+        batchBuckets ?? 4,
         () => context.getRemainingTimeInMillis() > 20000,
       ),
     ]);
@@ -57,7 +65,7 @@ export async function handler(_event: unknown, context: Context) {
         canContinue: () => context.getRemainingTimeInMillis() > 25000,
       }),
       () => context.getRemainingTimeInMillis() > 30000,
-      2,
+      batchBuckets ?? 2,
     );
     console.log(
       JSON.stringify({ event: "fame-sampled-publication", ...sampled }),
