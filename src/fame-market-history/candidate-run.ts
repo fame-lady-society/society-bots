@@ -18,7 +18,7 @@ export function candidateRun(
   table: string,
   now = Date.now,
 ) {
-  const read = async () => {
+  const read = async (signal?: AbortSignal) => {
     const row = (
       await db.send(
         new GetCommand({
@@ -26,6 +26,7 @@ export function candidateRun(
           Key: candidateRunKey,
           ConsistentRead: true,
         }),
+        { abortSignal: signal },
       )
     ).Item;
     if (
@@ -38,6 +39,16 @@ export function candidateRun(
   };
   return {
     read,
+    completed: async (signal?: AbortSignal) => {
+      const run = await read(signal);
+      if (!run) return undefined;
+      const jobs = await Promise.all(
+        candidatePlan(run.to).map((chunk) =>
+          candidateStore(db, table, now, chunk).read(signal),
+        ),
+      );
+      return jobs.every((job) => job?.completed === true) ? run : undefined;
+    },
     status: async () => {
       const run = await read();
       if (!run) return { state: "not-started" };

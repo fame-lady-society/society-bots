@@ -4,8 +4,16 @@ import {
   candidatePrevious,
   candidateSampleStart,
   candidateScope,
+  candidateHash,
+  candidateJobKey,
 } from "./candidate.ts";
-import { latestCompletedDay } from "./candidate-run.ts";
+import {
+  candidateRun,
+  candidateRunKey,
+  latestCompletedDay,
+} from "./candidate-run.ts";
+import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { digest } from "./model.ts";
 import { fullScope } from "./full-scope.ts";
 import { octoberScope } from "./october-scope.ts";
 import { originsFor } from "./pool-lifecycle.ts";
@@ -17,6 +25,41 @@ import { sampledFixture } from "./sampled-fixture.ts";
 import { reusePreAdmissionSample } from "./admission-opening.ts";
 import { sampledMarketBucket } from "./sampled-market.ts";
 const scope = fullScope();
+test("archive completion is derived from persisted chunk records", async () => {
+  const to = Date.parse("2026-10-13T00:00:00Z") / 1000;
+  const chunks = candidatePlan(to);
+  const run = {
+    ...candidateRunKey,
+    to,
+    desired: "running",
+    planHash: digest(JSON.stringify(chunks.map(candidateHash))),
+  };
+  const jobs = new Map(
+    chunks.map((chunk) => [
+      candidateJobKey(chunk).pk,
+      {
+        spec: JSON.stringify(candidateSpec(chunk)),
+        specHash: candidateHash(chunk),
+        predecessor: candidatePrevious(chunk),
+        desired: "running",
+        completed: true,
+      },
+    ]),
+  );
+  const db = {
+    send: async ({
+      input,
+    }: {
+      input: { Key: { pk: string; sk: string } };
+    }) => ({
+      Item: input.Key.sk === candidateRunKey.sk ? run : jobs.get(input.Key.pk),
+    }),
+  } as unknown as DynamoDBDocumentClient;
+  const completed = () => candidateRun(db, "archive").completed();
+  await expect(completed()).resolves.toEqual(run);
+  jobs.delete(candidateJobKey(chunks.at(-1)!).pk);
+  await expect(completed()).resolves.toBeUndefined();
+});
 test("frozen UTC cutoff includes all completed days and a shorter final chunk", () => {
   const to = latestCompletedDay(Date.parse("2026-10-13T02:00:00Z"));
   const chunks = candidatePlan(to);
