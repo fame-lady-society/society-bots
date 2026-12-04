@@ -1,5 +1,6 @@
 /** Compose immutable, dated market definitions without copying retained history. */
-import { GetCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import type { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
+import { candidateRun } from "./candidate-run.ts";
 import { HistoryError } from "./api.ts";
 import {
   activeDataset,
@@ -16,28 +17,27 @@ import {
 import type { SampledBucket, SampledPageRef } from "./sampled-live.ts";
 import { sampledPolicy, type Currency } from "./sampled-market.ts";
 
+const completedHistories = new WeakMap<
+  DynamoDBDocumentClient,
+  Map<string, HistorySegment[]>
+>();
+
 export async function completedArchiveHistory(
   db: DynamoDBDocumentClient,
   table: string,
   scopeId: string,
 ) {
+  const key = JSON.stringify([table, scopeId]);
+  const cache =
+    completedHistories.get(db) ?? new Map<string, HistorySegment[]>();
+  const cached = cache.get(key);
+  if (cached) return cached;
   const signal = AbortSignal.timeout(1500);
-  const [archive, { Item: run }] = await Promise.all([
+  const [archive, run] = await Promise.all([
     activeDataset(table, db, signal),
-    db.send(
-      new GetCommand({
-        TableName: table,
-        Key: { pk: "candidate:full-v1", sk: "run" },
-        ConsistentRead: true,
-      }),
-      { abortSignal: signal },
-    ),
+    candidateRun(db, table).completed(signal),
   ]);
-  if (
-    run?.state !== "complete" ||
-    run.completedChunks !== run.totalChunks ||
-    archive.scope.id !== scopeId
-  )
+  if (!run || archive.scope.id !== scopeId)
     throw new Error("Historical archive is incomplete or has the wrong scope");
   const boundary = integer(run.to, "historical archive cutoff", 300);
   const history = [
@@ -50,6 +50,9 @@ export async function completedArchiveHistory(
     },
   ];
   validateHistory(history);
+  // Completed chunks and their frozen cutoff cannot be changed by the runner.
+  cache.set(key, history);
+  completedHistories.set(db, cache);
   return history;
 }
 

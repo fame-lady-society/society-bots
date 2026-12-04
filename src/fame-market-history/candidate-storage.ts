@@ -34,14 +34,15 @@ export function candidateStore(
 ) {
   const candidateKey = candidateJobKey(chunk),
     spec = candidateSpec(chunk);
-  const get = async (Key: Record<string, string>) =>
+  const get = async (Key: Record<string, string>, signal?: AbortSignal) =>
     (
       await db.send(
         new GetCommand({ TableName: table, Key, ConsistentRead: true }),
+        { abortSignal: signal },
       )
     ).Item;
-  const read = async () => {
-    const row = await get(candidateKey);
+  const read = async (signal?: AbortSignal) => {
+    const row = await get(candidateKey, signal);
     if (
       row &&
       (row.specHash !== candidateHash(chunk) ||
